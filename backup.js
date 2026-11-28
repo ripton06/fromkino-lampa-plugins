@@ -563,6 +563,7 @@ function writeChanges(changes, storage) {
 // This entry runs as a normal Lampa extension, after its storage has been opened.
 // The extension owns its journal. The page loader never needs to call it.
 var portableComponent = 'fromkino_backup_portable';
+var lgPresetUrl = 'https://ripton06.github.io/fromkino-lampa-plugins/lg-webos.json';
 var scriptAddress = document.currentScript && document.currentScript.src;
 var restoring = false;
 function client(lampa, local) {
@@ -755,6 +756,7 @@ function installPortableBackup(lampa) {
     var notify = function (message) { return lampa.Noty.show(message); };
     var back = function () { return lampa.Controller.toggle('settings_component'); };
     var busy = true;
+    var lgRequest = null;
     var confirmName = 'Применить и перезапустить';
     function finish(result) {
         restoring = result === 'restored';
@@ -763,13 +765,15 @@ function installPortableBackup(lampa) {
         else if (result === 'failed')
             notify('Не удалось восстановить настройки. Прежние значения возвращены.');
     }
-    function confirm(preset) {
+    function confirm(preset, title) {
         var _this = this;
+        if (title === void 0) { title = 'Восстановить резервную копию?'; }
         var settings = Object.keys(preset.settings).length;
         lampa.Select.show({
-            title: 'Восстановить резервную копию?', nomark: true,
+            title: title,
+            nomark: true,
             items: [
-                { title: confirmName, subtitle: 'Настроек — ' + settings + ', расширений — ' + preset.plugins.length, apply: true },
+                { title: confirmName, subtitle: 'Настроек — ' + settings + ', расширений — ' + preset.plugins.length, apply: true, selected: true },
                 { title: 'Отмена' }
             ],
             onBack: back,
@@ -808,6 +812,95 @@ function installPortableBackup(lampa) {
         if (new Blob([text]).size > maxBytes)
             throw invalid();
         return text;
+    }
+    function preparePreset(value, fromText) {
+        if (fromText) {
+            if (typeof value !== 'string' || value.length > maxBytes || new Blob([value]).size > maxBytes)
+                throw invalid();
+            value = JSON.parse(value.replace(/^\uFEFF/, ''));
+        }
+        return portableImport(value, api);
+    }
+    function downloadJson(value, success, failure) {
+        var url;
+        try {
+            url = new URL(value.trim());
+            if (!/^https?:$/.test(url.protocol) || url.username || url.password)
+                throw invalid();
+        }
+        catch (_) {
+            failure('Введите полный HTTP- или HTTPS-адрес JSON-файла.');
+            return null;
+        }
+        var xhr, done = false;
+        var fail = function (message) {
+            if (done)
+                return;
+            done = true;
+            failure(message);
+        };
+        var networkError = function () { return fail('Не удалось загрузить копию. Проверьте адрес и доступ к файлу с телевизора.'); };
+        try {
+            xhr = new XMLHttpRequest();
+            xhr.open('GET', url.href, true);
+            xhr.withCredentials = false;
+            xhr.timeout = 20000;
+            xhr.onerror = xhr.ontimeout = networkError;
+            xhr.onabort = function () { done = true; };
+            xhr.onprogress = function (e) {
+                if (!done && (e.loaded > maxBytes || e.total > maxBytes)) {
+                    fail('Файл больше 8 МиБ.');
+                    xhr.abort();
+                }
+            };
+            xhr.onload = function () {
+                if (done)
+                    return;
+                if (xhr.status < 200 || xhr.status >= 300) {
+                    networkError();
+                    return;
+                }
+                done = true;
+                success(xhr.responseText);
+            };
+            xhr.send();
+            notify('Загружаю резервную копию…');
+        }
+        catch (_) {
+            networkError();
+        }
+        return xhr;
+    }
+    function cancelLgRequest() {
+        var pending = lgRequest;
+        lgRequest = null;
+        if (pending && pending.xhr)
+            pending.xhr.abort();
+    }
+    function restoreLg() {
+        if (busy || lgRequest)
+            return;
+        var pending = {};
+        lgRequest = pending;
+        pending.xhr = downloadJson(lgPresetUrl, function (text) {
+            if (lgRequest !== pending)
+                return;
+            lgRequest = null;
+            var preset;
+            try {
+                preset = preparePreset(text, true);
+            }
+            catch (_) {
+                notify('Не удалось прочитать готовую копию LG.');
+                return;
+            }
+            confirm(preset, 'Применить готовую копию LG?');
+        }, function (message) {
+            if (lgRequest !== pending)
+                return;
+            lgRequest = null;
+            notify(message);
+        });
     }
     function save(method) {
         return __awaiter(this, void 0, void 0, function () {
@@ -849,6 +942,7 @@ function installPortableBackup(lampa) {
         var _this = this;
         if (busy)
             return;
+        cancelLgRequest();
         var items = [{ title: 'На этом устройстве', method: 'device' }];
         if (typeof URL.createObjectURL === 'function' && 'download' in document.createElement('a'))
             items.unshift({ title: 'Скачать JSON-файл', method: 'file' });
@@ -888,6 +982,7 @@ function installPortableBackup(lampa) {
         var _this = this;
         if (busy)
             return;
+        cancelLgRequest();
         var webos = lampa.Platform && lampa.Platform.is && lampa.Platform.is('webos');
         var fileLabel = 'Выбрать JSON-файл';
         var active = true, generation = 0, input, request;
@@ -910,12 +1005,7 @@ function installPortableBackup(lampa) {
                 return;
             var preset;
             try {
-                if (fromText) {
-                    if (typeof value !== 'string' || value.length > maxBytes || new Blob([value]).size > maxBytes)
-                        throw invalid();
-                    value = JSON.parse(value.replace(/^\uFEFF/, ''));
-                }
-                preset = portableImport(value, api);
+                preset = preparePreset(value, fromText);
             }
             catch (_) {
                 notify('Выберите JSON-копию Lampa версии 1 до 8 МиБ.');
@@ -971,51 +1061,17 @@ function installPortableBackup(lampa) {
             row[0].appendChild(el);
         }
         function readUrl(value, id) {
-            var url;
-            try {
-                url = new URL(value.trim());
-                if (!/^https?:$/.test(url.protocol) || url.username || url.password)
-                    throw invalid();
-            }
-            catch (_) {
-                notify('Введите полный HTTP- или HTTPS-адрес JSON-файла.');
-                return;
-            }
-            var xhr = new XMLHttpRequest();
-            var fail = function () {
+            request = downloadJson(value, function (text) {
                 if (!active || id !== generation)
                     return;
                 request = null;
-                notify('Не удалось загрузить копию. Проверьте адрес и доступ к файлу с телевизора.');
-            };
-            request = xhr;
-            xhr.onerror = xhr.ontimeout = fail;
-            xhr.onprogress = function (e) {
-                if (active && id === generation && (e.loaded > maxBytes || e.total > maxBytes)) {
-                    next();
-                    notify('Файл больше 8 МиБ.');
-                }
-            };
-            xhr.onload = function () {
+                preview(text, true, id);
+            }, function (message) {
                 if (!active || id !== generation)
                     return;
-                if (xhr.status < 200 || xhr.status >= 300) {
-                    fail();
-                    return;
-                }
                 request = null;
-                preview(xhr.responseText, true, id);
-            };
-            try {
-                xhr.open('GET', url.href, true);
-                xhr.withCredentials = false;
-                xhr.timeout = 20000;
-                xhr.send();
-                notify('Загружаю резервную копию…');
-            }
-            catch (_) {
-                fail();
-            }
+                notify(message);
+            });
         }
         var items = [];
         if (typeof FileReader === 'function' && 'files' in document.createElement('input'))
@@ -1026,7 +1082,7 @@ function installPortableBackup(lampa) {
         items.push({ title: 'С этого устройства', method: 'device' });
         if (lampa.Input && lampa.Input.edit)
             items.push({ title: 'Вставить JSON', method: 'text' });
-        lampa.Select.show({ title: 'Восстановить копию', items: items, nomark: true, nohide: true,
+        var sourceMenu = { title: 'Восстановить копию', items: items, nomark: true, nohide: true,
             onBack: function () { leave(); back(); },
             onSelect: function (item) { return __awaiter(_this, void 0, void 0, function () {
                 var id, el, copy, _3, link_1, params;
@@ -1035,6 +1091,9 @@ function installPortableBackup(lampa) {
                         case 0:
                             if (!active || busy)
                                 return [2 /*return*/];
+                            // Some clients dismiss Select before dispatching OK despite nohide.
+                            if (typeof lampa.Select.opened === 'function' && !lampa.Select.opened())
+                                lampa.Select.show(sourceMenu);
                             id = next();
                             if (!(item.method === 'file')) return [3 /*break*/, 1];
                             el = fileControl();
@@ -1097,24 +1156,34 @@ function installPortableBackup(lampa) {
                     }
                 });
             }); }
-        });
+        };
+        lampa.Select.show(sourceMenu);
     }
     var settings = lampa.SettingsApi;
     var title = settings.getComponent && settings.getComponent('fromkino_backup') ? 'Резервная копия (переносимая)' : 'Резервная копия';
     settings.addComponent({ component: portableComponent, name: title,
         icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 14v5h16v-5M12 3v11m-4-4 4 4 4-4"/></svg>' });
+    var actions = [['Сохранить копию', saveMenu], ['Восстановить копию', restoreMenu]];
+    if (typeof XMLHttpRequest === 'function')
+        actions.unshift(['Готовая копия LG', restoreLg]);
     try {
-        for (var _b = __values([['Сохранить копию', saveMenu], ['Восстановить копию', restoreMenu]]), _c = _b.next(); !_c.done; _c = _b.next()) {
-            var pair = _c.value;
+        for (var actions_1 = __values(actions), actions_1_1 = actions_1.next(); !actions_1_1.done; actions_1_1 = actions_1.next()) {
+            var pair = actions_1_1.value;
             settings.addParam({ component: portableComponent, param: { type: 'button' }, field: { name: pair[0] }, onChange: pair[1] });
         }
     }
     catch (e_17_1) { e_17 = { error: e_17_1 }; }
     finally {
         try {
-            if (_c && !_c.done && (_a = _b.return)) _a.call(_b);
+            if (actions_1_1 && !actions_1_1.done && (_a = actions_1.return)) _a.call(actions_1);
         }
         finally { if (e_17) throw e_17.error; }
+    }
+    var events = lampa.Settings && lampa.Settings.listener;
+    if (events && events.follow) {
+        events.follow('open', function (e) { if (e.name !== portableComponent)
+            cancelLgRequest(); });
+        events.follow('close', cancelLgRequest);
     }
     window.fromkinoPortableBackupInstalled = true;
     window.addEventListener('pagehide', function () {
