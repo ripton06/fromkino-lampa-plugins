@@ -425,7 +425,7 @@ var __read = (this && this.__read) || function (o, n) {
                         case 6:
                             catalog = _c.apply(void 0, [_e.sent(), response.url || url]);
                             if (catalog)
-                                return [2, __assign({ id: id }, catalog)];
+                                return [2, __assign({ id: id, embedUrl: url }, catalog)];
                             _e.label = 7;
                         case 7:
                             ids_1_1 = ids_1.next();
@@ -678,6 +678,7 @@ var __read = (this && this.__read) || function (o, n) {
             var size = preferredSize(item ? sizesByItem.get(item) || [] : [], selection.quality);
             return {
                 record: item,
+                embedUrl: catalog === null || catalog === void 0 ? void 0 : catalog.embedUrl,
                 rows: (season === null || season === void 0 ? void 0 : season.episodes.map(function (e) { return e.episode || ""; })) || [],
                 selected: (item === null || item === void 0 ? void 0 : item.episode) || "",
                 season: season === null || season === void 0 ? void 0 : season.number,
@@ -780,8 +781,8 @@ var __read = (this && this.__read) || function (o, n) {
         return $("<span>").text(String(text)).html();
     }
     function playbackData(movie, id, season, item, selection, byWidth) {
-        var _a, _b, _c, _d;
-        var _e = __read(portableUrls(item), 2), url = _e[0], reserve = _e[1];
+        var _a, _b, _c, _d, _e, _f;
+        var _g = __read(portableUrls(item), 2), url = _g[0], reserve = _g[1];
         var title = String(movie.title || movie.name || "Collaps");
         var series = season !== null;
         var key = "fromkino:collaps:" + id + (series ? ":" + season + ":" + item.episode : "");
@@ -796,9 +797,11 @@ var __read = (this && this.__read) || function (o, n) {
         if (((_a = Lampa.Timeline) === null || _a === void 0 ? void 0 : _a.view) && ((_b = Lampa.Utils) === null || _b === void 0 ? void 0 : _b.hash)) {
             data.timeline = Lampa.Timeline.view(Lampa.Utils.hash(key), (_d = (_c = Lampa.Timeline).link) === null || _d === void 0 ? void 0 : _d.call(_c, movie, season, item.episode));
         }
-        if (item.hls && !externalPlayer() && supportsHlsJs())
+        if (item.hls && !externalPlayer() && supportsHlsJs()) {
             data.hls_type = "hlsjs";
-        if (reserve && reserve !== url)
+            data.hls_manifest_timeout = 15e3;
+        }
+        if (reserve && reserve !== url && (externalPlayer() || reserve !== item.dash || supportsDash() || ((_f = (_e = document.createElement("video")).canPlayType) === null || _f === void 0 ? void 0 : _f.call(_e, "application/dash+xml"))))
             data.url_reserve = reserve;
         if (series) {
             data.season = season;
@@ -885,6 +888,7 @@ var __read = (this && this.__read) || function (o, n) {
             var chosen = preferredSize(sizes, selection.quality);
             if (!chosen)
                 return;
+            playing.info.declaredLevel = { tier: chosen.tier, width: chosen.width, height: chosen.height };
             if (playing.level !== chosen.level)
                 chosen.level.enabled = true;
             playing.level = chosen.level;
@@ -898,6 +902,7 @@ var __read = (this && this.__read) || function (o, n) {
                     size.level.enabled = true;
                     playing.level = size.level;
                     selection.quality = { tier: size.tier, width: size.width, height: size.height };
+                    playing.info.declaredLevel = selection.quality;
                 }
             }); });
             playing.levelsMenu = menu;
@@ -910,6 +915,505 @@ var __read = (this && this.__read) || function (o, n) {
         video.listener.follow("destroy", function () {
             session = null;
         });
+    }
+    var collapsHasTestLog = false;
+    function followCollapsBuffer() {
+        var _a, _b;
+        var player = Lampa.Player, video = Lampa.PlayerVideo;
+        if (!((_a = player === null || player === void 0 ? void 0 : player.listener) === null || _a === void 0 ? void 0 : _a.follow) || !((_b = video === null || video === void 0 ? void 0 : video.listener) === null || _b === void 0 ? void 0 : _b.follow) || !video.video || !video.play)
+            return;
+        var session, traceNext = true;
+        function stop() {
+            if (session)
+                session.stop();
+            session = null;
+        }
+        player.listener.follow("ready", function (data) {
+            stop();
+            if ((data === null || data === void 0 ? void 0 : data.collapsStandalone) && player.opened() && player.playdata() === data && !externalPlayer()) {
+                var trace = traceNext ? collapsStartupTrace() : null;
+                traceNext = false;
+                session = watchCollapsBuffer(player, video, data, trace);
+            }
+        });
+        player.listener.follow("destroy", stop);
+        video.listener.follow("destroy", function () {
+            if (session)
+                session.detached();
+        });
+        video.listener.follow("pause", function () {
+            if (session)
+                session.userPause();
+        });
+        video.listener.follow("error", function (e) {
+            if (session && e)
+                session.error(e);
+        });
+    }
+    function streamKind(url) {
+        return /\.mpd(?:$|[?#])/i.test(url || "") ? "DASH" : /\.m3u8(?:$|[?#])/i.test(url || "") ? "HLS" : "—";
+    }
+    function collapsStartupTrace() {
+        var started = Date.now();
+        var lines = [];
+        var print = typeof console !== "undefined" && typeof console.log === "function" ? console.log.bind(console) : null;
+        function write(event, kind, media, seconds) {
+            var elapsed = Date.now() - started;
+            if (elapsed > 12e4 || lines.length >= 20 || !print)
+                return;
+            var state = media ? " · t=" + Number(media.currentTime || 0).toFixed(1) + " с · буфер=" + seconds.toFixed(1) + " с · ready=" + Number(media.readyState || 0) + " · pause=" + (media.paused ? 1 : 0) + (media.videoWidth ? " · кадр=" + Number(media.videoWidth) + "×" + Number(media.videoHeight || 0) : "") : "";
+            var line = "тест +" + (elapsed / 1e3).toFixed(1) + " с · " + kind + " · " + event + state;
+            lines.push(line);
+            try {
+                print("Collaps", line);
+                collapsHasTestLog = true;
+            }
+            catch (_) {
+            }
+        }
+        write.flush = function () {
+            var e_9, _a;
+            var _b, _c;
+            try {
+                if (print && typeof ((_b = Lampa.Console) === null || _b === void 0 ? void 0 : _b.export) === "function") {
+                    var saved = ((_c = Lampa.Console.export()) === null || _c === void 0 ? void 0 : _c.Collaps) || [];
+                    var _loop_2 = function (line) {
+                        if (!saved.some(function (entry) { return Array.isArray(entry.message) && entry.message[1] === line; }))
+                            console.log("Collaps", line);
+                    };
+                    try {
+                        for (var lines_1 = __values(lines), lines_1_1 = lines_1.next(); !lines_1_1.done; lines_1_1 = lines_1.next()) {
+                            var line = lines_1_1.value;
+                            _loop_2(line);
+                        }
+                    }
+                    catch (e_9_1) { e_9 = { error: e_9_1 }; }
+                    finally {
+                        try {
+                            if (lines_1_1 && !lines_1_1.done && (_a = lines_1.return)) _a.call(lines_1);
+                        }
+                        finally { if (e_9) throw e_9.error; }
+                    }
+                }
+            }
+            catch (_) {
+            }
+            lines.length = 0;
+        };
+        return write;
+    }
+    function watchCollapsBuffer(player, video, data, trace) {
+        var _a, _b;
+        var targetSeconds = 5, idleLimit = 18e3, holdLimit = 8e3;
+        var media, timer, label, phase, since, lastProgress, lastPosition, lastEnd;
+        var heldAt = null, pausedReadyAt = null, askedForPlay = false, triedHold = false, ownPause = false, pausedByUser = false;
+        var resumeAt = 0, stopped = false, slowReported = false, reportedFrame = "";
+        var kind = streamKind(data.url), nativeReserve, switchedTo;
+        var originalUrl = data.url, originalReserve = data.url_reserve;
+        var reportedErrors = {};
+        function owns() {
+            return !stopped && player.opened() && player.playdata() === data;
+        }
+        function arm() {
+            if (timer == null)
+                timer = setInterval(check, 300);
+        }
+        function quiet() {
+            if (timer != null)
+                clearInterval(timer);
+            timer = null;
+        }
+        function hide() {
+            if (label && label.parentNode)
+                label.parentNode.removeChild(label);
+            label = null;
+        }
+        function show(text) {
+            if (!label && player.render) {
+                var rendered = player.render(true);
+                var root = (rendered === null || rendered === void 0 ? void 0 : rendered.appendChild) ? rendered : rendered === null || rendered === void 0 ? void 0 : rendered[0];
+                if (!(root === null || root === void 0 ? void 0 : root.appendChild))
+                    return;
+                label = document.createElement("div");
+                label.setAttribute("role", "status");
+                label.style.cssText = "position:absolute;top:64%;left:0;right:0;text-align:center;color:#fff;text-shadow:0 1px 3px #000;pointer-events:none;z-index:5";
+                root.appendChild(label);
+            }
+            if (label && label.textContent !== text)
+                label.textContent = text;
+        }
+        function ahead() {
+            var ranges = media.buffered, at = media.currentTime;
+            if (!ranges || !ranges.start || !ranges.end)
+                return 0;
+            for (var i = 0; i < ranges.length; i++) {
+                if (ranges.start(i) <= at + 0.15 && ranges.end(i) > at)
+                    return ranges.end(i) - at;
+            }
+            return 0;
+        }
+        function log(event) {
+            if (trace)
+                trace(event, kind, media, media ? ahead() : 0);
+        }
+        function selectedQuality() {
+            var _a;
+            var level = data.collapsStandalone.declaredLevel || ((_a = data.collapsStandalone.selection) === null || _a === void 0 ? void 0 : _a.quality);
+            var tier = Number((level === null || level === void 0 ? void 0 : level.tier) || Lampa.Storage.field("video_quality_default"));
+            return "выбор=" + (tier > 0 && tier <= 8640 ? tier + "p" : "авто") + ((level === null || level === void 0 ? void 0 : level.width) && (level === null || level === void 0 ? void 0 : level.height) ? " (" + Number(level.width) + "×" + Number(level.height) + ")" : "");
+        }
+        function reportFrame() {
+            if (!trace || !media || media.paused || !media.videoWidth || media.currentTime < 0.05)
+                return;
+            var size = media.videoWidth + "x" + media.videoHeight;
+            if (reportedFrame === size)
+                return;
+            log((reportedFrame ? "смена размера" : "первый кадр, время видео идёт") + " · " + selectedQuality());
+            reportedFrame = size;
+            media.removeEventListener("timeupdate", reportFrame);
+        }
+        function phaseStart(name) {
+            phase = name;
+            since = lastProgress = Date.now();
+            lastPosition = (media === null || media === void 0 ? void 0 : media.currentTime) || 0;
+            lastEnd = -1;
+            triedHold = false;
+            slowReported = false;
+            arm();
+        }
+        function userPause() {
+            if (!pausedByUser)
+                log("пауза плеера");
+            pausedByUser = true;
+            heldAt = null;
+            pausedReadyAt = null;
+            hide();
+            quiet();
+        }
+        function waiting() {
+            if (!owns() || !media || pausedByUser || media.ended || heldAt !== null)
+                return;
+            if (phase === "flow") {
+                phaseStart("waiting");
+                log("ожидание данных");
+            }
+        }
+        function error(e) {
+            var _a, _b;
+            if (!owns())
+                return;
+            var match = /\bdetails\s*\[([a-zA-Z][a-zA-Z0-9]{0,40})\]/.exec(String(e.error || ""));
+            var known = ((_a = window.Hls) === null || _a === void 0 ? void 0 : _a.ErrorDetails) || {};
+            var detail = match && (match[1] === "bufferStalledError" || Object.keys(known).some(function (key2) { return known[key2] === match[1]; })) ? match[1] : "mediaError";
+            var fatal = typeof e.fatal === "boolean" ? String(e.fatal) : "?";
+            var key = kind + " " + detail + " " + fatal;
+            if (trace && !reportedErrors[key]) {
+                reportedErrors[key] = true;
+                var code = Number(((_b = media === null || media === void 0 ? void 0 : media.error) === null || _b === void 0 ? void 0 : _b.code) || 0);
+                log("ошибка " + detail + " fatal=" + fatal + (code >= 1 && code <= 4 ? " mediaCode=" + code : ""));
+            }
+            if (!e.fatal && detail === "bufferStalledError")
+                waiting();
+        }
+        function restorePosition() {
+            if (!resumeAt || media.readyState < 1)
+                return;
+            if (media.currentTime >= 1) {
+                resumeAt = 0;
+                return;
+            }
+            if (media.seeking)
+                return;
+            var wanted = resumeAt;
+            try {
+                media.currentTime = Number.isFinite(media.duration) && media.duration > 0 ? Math.min(wanted, Math.max(0, media.duration - 0.1)) : wanted;
+                resumeAt = 0;
+            }
+            catch (_) {
+            }
+        }
+        var handlers = {
+            play: function () {
+                if (!owns())
+                    return;
+                var resuming = pausedByUser;
+                pausedByUser = false;
+                heldAt = null;
+                hide();
+                if (resuming)
+                    phaseStart("waiting");
+                else if (phase !== "flow")
+                    arm();
+            },
+            pause: function () {
+                if (ownPause)
+                    ownPause = false;
+                else
+                    userPause();
+            },
+            playing: function () {
+                check();
+            },
+            waiting: waiting,
+            stalled: waiting,
+            progress: function () {
+                if (phase !== "flow" && !pausedByUser)
+                    check();
+            },
+            seeking: function () {
+                if (!pausedByUser && media && !media.ended)
+                    phaseStart("waiting");
+            },
+            seeked: function () {
+                restorePosition();
+                if (!pausedByUser && media && !media.ended)
+                    phaseStart("waiting");
+            },
+            loadedmetadata: restorePosition,
+            canplay: restorePosition,
+            ended: function () {
+                hide();
+                quiet();
+            }
+        };
+        function unbind() {
+            var e_10, _a;
+            if (media) {
+                try {
+                    for (var _b = __values(Object.keys(handlers)), _c = _b.next(); !_c.done; _c = _b.next()) {
+                        var type = _c.value;
+                        media.removeEventListener(type, handlers[type]);
+                    }
+                }
+                catch (e_10_1) { e_10 = { error: e_10_1 }; }
+                finally {
+                    try {
+                        if (_c && !_c.done && (_a = _b.return)) _a.call(_b);
+                    }
+                    finally { if (e_10) throw e_10.error; }
+                }
+                if (trace)
+                    media.removeEventListener("timeupdate", reportFrame);
+                if (trace)
+                    media.removeEventListener("resize", reportFrame);
+            }
+            media = null;
+            ownPause = false;
+            heldAt = null;
+        }
+        function bind(el) {
+            var e_11, _a;
+            unbind();
+            if (!el || el.tagName !== "VIDEO" || !el.addEventListener || !el.removeEventListener)
+                return false;
+            media = el;
+            media.preload = "auto";
+            pausedByUser = false;
+            pausedReadyAt = null;
+            askedForPlay = false;
+            try {
+                for (var _b = __values(Object.keys(handlers)), _c = _b.next(); !_c.done; _c = _b.next()) {
+                    var type = _c.value;
+                    media.addEventListener(type, handlers[type]);
+                }
+            }
+            catch (e_11_1) { e_11 = { error: e_11_1 }; }
+            finally {
+                try {
+                    if (_c && !_c.done && (_a = _b.return)) _a.call(_b);
+                }
+                finally { if (e_11) throw e_11.error; }
+            }
+            reportedFrame = "";
+            if (trace) {
+                media.addEventListener("timeupdate", reportFrame);
+                media.addEventListener("resize", reportFrame);
+            }
+            phaseStart("startup");
+            if (nativeReserve && !data.url_reserve) {
+                kind = nativeReserve;
+                log("штатный переход на резерв");
+            }
+            nativeReserve = null;
+            restorePosition();
+            return true;
+        }
+        function stop() {
+            if (stopped)
+                return;
+            log("выход");
+            stopped = true;
+            quiet();
+            hide();
+            unbind();
+            if (switchedTo && data.url === switchedTo && !data.url_reserve) {
+                data.url = originalUrl;
+                data.url_reserve = originalReserve;
+            }
+            if (trace)
+                trace.flush();
+        }
+        function detached() {
+            if (data.url_reserve)
+                nativeReserve = streamKind(data.url_reserve);
+            unbind();
+            hide();
+            if (owns())
+                arm();
+        }
+        function noData() {
+            var alt = data.url_reserve;
+            if (alt && alt !== data.url && video.destroy && video.url) {
+                resumeAt = media.currentTime || 0;
+                log("18 с без прогресса, переход на " + streamKind(alt));
+                delete data.url_reserve;
+                data.url = alt;
+                switchedTo = alt;
+                kind = streamKind(alt);
+                unbind();
+                try {
+                    video.destroy(true);
+                    video.url(alt, true);
+                    if (bind(video.video())) {
+                        Lampa.Noty.show(/\.mpd(?:$|[?#])/i.test(alt) ? "Collaps: переключение на DASH." : "Collaps: переключение на HLS.");
+                        return;
+                    }
+                }
+                catch (_) {
+                }
+            }
+            log("нет доступного потока");
+            stop();
+            player.close();
+            Lampa.Noty.show("Collaps не получил данные для воспроизведения. Откройте источник заново или выберите другое качество.");
+        }
+        function requestPlay() {
+            var _a;
+            askedForPlay = true;
+            quiet();
+            hide();
+            log("буфер готов, ожидается нажатие Play");
+            if (!((_a = Lampa.Select) === null || _a === void 0 ? void 0 : _a.show) || !player.toggle) {
+                show("Collaps: нажмите Play для воспроизведения.");
+                return;
+            }
+            Lampa.Select.show({ title: "Видео загружено", nomark: true, items: [
+                    { title: "Воспроизвести", play: true, selected: true },
+                    { title: "Вернуться к источнику" }
+                ], onBack: function () {
+                    if (owns())
+                        player.close();
+                }, onSelect: function (item) {
+                    if (!owns())
+                        return;
+                    if (!item.play) {
+                        player.close();
+                        return;
+                    }
+                    player.toggle();
+                    lastProgress = Date.now();
+                    arm();
+                    video.play();
+                } });
+        }
+        function check() {
+            var _a;
+            if (!owns()) {
+                stop();
+                return;
+            }
+            var el = video.video();
+            if (el !== media && !bind(el)) {
+                stop();
+                return;
+            }
+            if (!media || pausedByUser || media.ended)
+                return;
+            var now = Date.now(), pos = media.currentTime || 0;
+            if (document.hidden || typeof ((_a = Lampa.Select) === null || _a === void 0 ? void 0 : _a.opened) === "function" && Lampa.Select.opened()) {
+                lastProgress = now;
+                since = now;
+                pausedReadyAt = null;
+                hide();
+                return;
+            }
+            var seconds = ahead();
+            var goal = Number.isFinite(media.duration) && media.duration > 0 ? Math.min(targetSeconds, Math.max(0, media.duration - pos)) : targetSeconds;
+            var moved = Math.abs(pos - lastPosition) > 0.08;
+            if (moved || seconds > 0 && pos + seconds > lastEnd + 0.1) {
+                lastProgress = now;
+                lastPosition = pos;
+                lastEnd = pos + seconds;
+            }
+            if (heldAt !== null) {
+                if (!media.seeking && (seconds + 0.05 >= goal || now - heldAt >= holdLimit)) {
+                    heldAt = null;
+                    log(seconds + 0.05 >= goal ? "буфер готов" : "лимит ожидания буфера");
+                    if (media.paused)
+                        video.play();
+                }
+            }
+            else if (phase !== "flow" && !triedHold && !media.paused && !media.seeking && seconds > 0.03 && seconds + 0.05 < goal && (phase === "startup" || now - since >= 1200)) {
+                triedHold = true;
+                ownPause = true;
+                heldAt = now;
+                try {
+                    media.pause();
+                }
+                catch (_) {
+                    ownPause = false;
+                    heldAt = null;
+                }
+                if (heldAt !== null)
+                    log("накопление до " + Math.ceil(goal) + " с");
+            }
+            if (phase !== "flow" && heldAt === null && !media.paused && !media.seeking && moved && (seconds > 0 || media.readyState >= 3)) {
+                if (phase === "waiting" && reportedFrame)
+                    log("воспроизведение продолжилось");
+                else
+                    reportFrame();
+                phase = "flow";
+                hide();
+                quiet();
+                return;
+            }
+            if (phase === "flow")
+                return;
+            if (heldAt === null && media.paused && !media.seeking && media.readyState >= 2 && seconds > 0) {
+                if (pausedReadyAt === null)
+                    pausedReadyAt = now;
+                if (!askedForPlay && now - pausedReadyAt >= 5e3) {
+                    requestPlay();
+                    return;
+                }
+            }
+            else
+                pausedReadyAt = null;
+            if (!slowReported && now - since >= 5e3) {
+                slowReported = true;
+                log("ожидание данных или кадра");
+            }
+            if (now - lastProgress >= idleLimit) {
+                if (media.paused && heldAt === null && media.readyState >= 2 && seconds > 0) {
+                    log("данные готовы, ожидается Play");
+                    show("Collaps: нажмите Play для воспроизведения.");
+                    quiet();
+                    return;
+                }
+                noData();
+                return;
+            }
+            if (heldAt !== null || now - since >= 1e3)
+                show("Буферизация Collaps · " + Math.min(Math.floor(seconds), Math.ceil(goal)) + " / " + Math.ceil(goal) + " с");
+        }
+        var version = String(((_a = Lampa.Manifest) === null || _a === void 0 ? void 0 : _a.app_version) || "");
+        var device = ["webos", "tizen", "android", "browser", "apple", "orsay"].find(function (name) { var _a, _b; return (_b = (_a = Lampa.Platform) === null || _a === void 0 ? void 0 : _a.is) === null || _b === void 0 ? void 0 : _b.call(_a, name); }) || "другой";
+        var ua = String(((_b = window.navigator) === null || _b === void 0 ? void 0 : _b.userAgent) || "");
+        var browser = ua.match(/\b(?:Edg|Firefox|OPR|YaBrowser)\/\d{1,3}\b/) || ua.match(/\b(?:Chrome|Version)\/\d{1,3}\b/);
+        log("старт · ядро=" + (/^\d+(?:\.\d+){1,3}$/.test(version) ? version : "?") + " · клиент=" + device + (browser ? " " + browser[0] : "") + " · резерв=" + streamKind(data.url_reserve) + " · " + selectedQuality());
+        if (!bind(video.video()))
+            stop();
+        return { stop: stop, detached: detached, userPause: userPause, error: error };
     }
     var collapsComponent = "collaps_standalone";
     function addCollapsButton(activity, movie, cardSource) {
@@ -950,11 +1454,50 @@ var __read = (this && this.__read) || function (o, n) {
         var header = $("<div></div>").css({ display: "flex", flexWrap: "wrap" });
         var captions = { season: "Сезон", voice: "Озвучка", quality: "Качество" };
         var buttons = {};
+        var consoleButton, providerButton, closeProvider;
         var rows = new Map();
         var rowKey, last, closed = false, menuRequest = 0;
         var active = function () { var _a; return !closed && ((_a = Lampa.Activity.active()) === null || _a === void 0 ? void 0 : _a.activity) === _this.activity; };
         var contentActive = function () { var _a; return active() && !Lampa.Player.opened() && ((_a = Lampa.Controller.enabled()) === null || _a === void 0 ? void 0 : _a.name) === "content"; };
         var source = new CollapsSource(movie, function (signal) { return externalIds(movie, signal); }, function () { return render(); }, portableUrls);
+        function openProvider() {
+            var _this = this;
+            var url = source.view().embedUrl;
+            if (!url || !contentActive() || closeProvider)
+                return;
+            var viewer = Lampa.Iframe;
+            var root = viewer.render()[0];
+            var original = root.querySelector("iframe");
+            if (!original)
+                return;
+            var frame = document.createElement("iframe");
+            frame.className = original.className;
+            frame.title = "Плеер Collaps";
+            frame.allow = "autoplay; fullscreen; picture-in-picture";
+            frame.setAttribute("allowfullscreen", "");
+            frame.style.pointerEvents = "auto";
+            var back = document.createElement("button");
+            back.type = "button";
+            back.className = "collaps-standalone-provider-back";
+            back.textContent = "Назад";
+            back.style.cssText = "position:absolute;top:0;left:2em;height:2em;padding:0 1em;background:#222;color:white;border:0;font:inherit;cursor:pointer;z-index:1";
+            closeProvider = function () { return viewer.close(); };
+            back.onclick = closeProvider;
+            original.parentNode.replaceChild(frame, original);
+            root.appendChild(back);
+            viewer.show({ url: url, onBack: function () {
+                    closeProvider = null;
+                    if (frame.parentNode)
+                        frame.parentNode.replaceChild(original, frame);
+                    if (back.parentNode)
+                        back.parentNode.removeChild(back);
+                    if (active()) {
+                        last = providerButton[0];
+                        _this.start();
+                    }
+                } });
+            frame.focus();
+        }
         function row(title, detail) {
             var el = $('<div class="torrent-item selector collaps-standalone-row"></div>');
             el.append($('<div class="torrent-item__title"></div>').text(title));
@@ -968,12 +1511,16 @@ var __read = (this && this.__read) || function (o, n) {
             return el;
         }
         var render = function (focusRows) {
-            var e_9, _a;
+            var e_12, _a;
             var _b;
             if (focusRows === void 0) { focusRows = false; }
             if (closed)
                 return;
             var view = source.view();
+            if (consoleButton)
+                consoleButton.toggle(collapsHasTestLog);
+            if (providerButton)
+                providerButton.toggle(Boolean(view.embedUrl));
             buttons.season.toggle(view.season != null).text("Сезон " + ((_b = view.season) !== null && _b !== void 0 ? _b : ""));
             buttons.voice.toggle(Boolean(view.voice) && selectableTracks(view.record)).text("Озвучка · " + (view.voice || ""));
             buttons.quality.toggle(view.quality != null && selectableLevels(view.record)).text(view.quality ? "Качество · " + view.quality : "Качество");
@@ -991,7 +1538,7 @@ var __read = (this && this.__read) || function (o, n) {
                     scroll.append($('<div class="torrent-item" role="status"></div>').text("Загрузка Collaps…"));
                 }
                 else {
-                    var _loop_2 = function (id) {
+                    var _loop_3 = function (id) {
                         var el = row(id ? "Серия " + id : "Смотреть фильм");
                         rows.set(id, el[0]);
                         el.on("hover:focus", function () { return source.focus(id); });
@@ -1006,15 +1553,15 @@ var __read = (this && this.__read) || function (o, n) {
                     try {
                         for (var _c = __values(view.rows), _d = _c.next(); !_d.done; _d = _c.next()) {
                             var id = _d.value;
-                            _loop_2(id);
+                            _loop_3(id);
                         }
                     }
-                    catch (e_9_1) { e_9 = { error: e_9_1 }; }
+                    catch (e_12_1) { e_12 = { error: e_12_1 }; }
                     finally {
                         try {
                             if (_d && !_d.done && (_a = _c.return)) _a.call(_c);
                         }
-                        finally { if (e_9) throw e_9.error; }
+                        finally { if (e_12) throw e_12.error; }
                     }
                 }
             }
@@ -1062,8 +1609,9 @@ var __read = (this && this.__read) || function (o, n) {
             });
         }); };
         this.create = function () {
-            var e_10, _a;
-            var _loop_3 = function (kind) {
+            var e_13, _a;
+            var _b, _c;
+            var _loop_4 = function (kind) {
                 var button = $("<div></div>").addClass("simple-button selector collaps-standalone-" + kind).css({ "margin-right": ".6em", "white-space": "nowrap" }).hide();
                 button.on("hover:enter", function () { return choose(kind); });
                 button.on("hover:focus", function () {
@@ -1073,17 +1621,36 @@ var __read = (this && this.__read) || function (o, n) {
                 header.append(button);
             };
             try {
-                for (var _b = __values(["season", "voice", "quality"]), _c = _b.next(); !_c.done; _c = _b.next()) {
-                    var kind = _c.value;
-                    _loop_3(kind);
+                for (var _d = __values(["season", "voice", "quality"]), _e = _d.next(); !_e.done; _e = _d.next()) {
+                    var kind = _e.value;
+                    _loop_4(kind);
                 }
             }
-            catch (e_10_1) { e_10 = { error: e_10_1 }; }
+            catch (e_13_1) { e_13 = { error: e_13_1 }; }
             finally {
                 try {
-                    if (_c && !_c.done && (_a = _b.return)) _a.call(_b);
+                    if (_e && !_e.done && (_a = _d.return)) _a.call(_d);
                 }
-                finally { if (e_10) throw e_10.error; }
+                finally { if (e_13) throw e_13.error; }
+            }
+            if (((_b = Lampa.Iframe) === null || _b === void 0 ? void 0 : _b.show) && Lampa.Iframe.render && Lampa.Iframe.close) {
+                providerButton = $('<div class="simple-button selector collaps-standalone-provider"></div>').text("Плеер источника").hide();
+                providerButton.on("hover:focus", function () {
+                    last = providerButton[0];
+                });
+                providerButton.on("hover:enter", openProvider.bind(_this));
+                header.append(providerButton);
+            }
+            if (typeof ((_c = Lampa.Console) === null || _c === void 0 ? void 0 : _c.export) === "function") {
+                consoleButton = $('<div class="simple-button selector collaps-standalone-console"></div>').text("Консоль").hide();
+                consoleButton.on("hover:focus", function () {
+                    last = consoleButton[0];
+                });
+                consoleButton.on("hover:enter", function () {
+                    if (active())
+                        Lampa.Controller.toggle("console");
+                });
+                header.append(consoleButton);
             }
             explorer.appendHead(header);
             scroll.body().addClass("torrent-list");
@@ -1133,6 +1700,8 @@ var __read = (this && this.__read) || function (o, n) {
         };
         this.destroy = function () {
             closed = true;
+            if (closeProvider)
+                closeProvider();
             ++menuRequest;
             source.destroy();
             scroll.destroy();
@@ -1144,6 +1713,7 @@ var __read = (this && this.__read) || function (o, n) {
             return;
         Lampa.Component.add(collapsComponent, CollapsScreen);
         followStockPlayer();
+        followCollapsBuffer();
         Lampa.Listener.follow("full", function (e) {
             var _a, _b, _c;
             if (e.type === "complite")
